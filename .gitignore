@@ -1,16 +1,34 @@
-# Ignorar dependências (são muito pesadas)
+# ==============================
+# 🛡️ ESCUDO DO SISTEMA FLEXO
+# ==============================
+
+# 1. Dependências do Motor (Muito pesado)
 node_modules/
 
-# Ignorar o Banco de Dados (O Cofre)
+# 2. Banco de Dados (O Cofre - NUNCA SUBIR)
 *.db
 *.sqlite
 database.db
+database.db-journal
 
-# Ignorar a pasta de Backups
+# 3. Arquivos gerados pelo sistema (PDFs, OS, Pedidos, Imagens)
+/OS_Flexo/
+/Pedidos/
+/uploads/
+*.pdf
+*.png
+*.jpg
+*.jpeg
+
+# 4. Backups 
 /backups/
 /backup/
 *.bak
 
-# Ignorar os PDFs e Imagens das OS
-/OS_Flexo/
-/uploads/
+# 5. Senhas e Variáveis de Ambiente
+.env
+.env.*
+
+# 6. Logs de erro
+npm-debug.log*
+*.log
