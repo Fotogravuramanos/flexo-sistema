@@ -1,0 +1,16 @@
+# Ignorar dependências (são muito pesadas)
+node_modules/
+
+# Ignorar o Banco de Dados (O Cofre)
+*.db
+*.sqlite
+database.db
+
+# Ignorar a pasta de Backups
+/backups/
+/backup/
+*.bak
+
+# Ignorar os PDFs e Imagens das OS
+/OS_Flexo/
+/uploads/
