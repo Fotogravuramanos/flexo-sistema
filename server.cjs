@@ -61,6 +61,8 @@ db.exec(`
     role TEXT DEFAULT "arte",
     codigo TEXT DEFAULT "",
     allowed_tabs TEXT DEFAULT "",
+    status_permitidos TEXT DEFAULT "",
+    acoes_permitidas TEXT DEFAULT "",
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
   CREATE TABLE IF NOT EXISTS config_items (
@@ -233,19 +235,24 @@ function getRoleDefaultsServer(role) {
   };
 }
 
-// Migrar operadores existentes: FORÇAR defaults de permissões baseado no papel atual
-// Roda SEMPRE na inicialização para garantir consistência
+// Migrar operadores existentes: inicializar permissões se estiverem vazias
 try {
-  const opsToMigrate = db.prepare("SELECT name, role FROM operators").all();
+  const opsToMigrate = db.prepare("SELECT name, role, status_permitidos, acoes_permitidas FROM operators").all();
   const updatePerms = db.prepare("UPDATE operators SET status_permitidos = ?, acoes_permitidas = ? WHERE name = ?");
   for (const op of opsToMigrate) {
-    const defaults = getRoleDefaultsServer(op.role);
-    const sp = JSON.stringify(defaults.statusPermitidos);
-    const ap = JSON.stringify(defaults.acoesPermitidas);
-    updatePerms.run(sp, ap, op.name);
-    console.log(`[MIGRAÇÃO] Operador atualizado: ${op.name}, papel: ${op.role}, statusPermitidos: ${sp}, acoesPermitidas: ${ap}`);
+    // Só migra se as colunas estiverem vazias ou forem nulas/inválidas
+    const needsStatus = !op.status_permitidos || op.status_permitidos === "" || op.status_permitidos === "[]";
+    const needsAcoes = !op.acoes_permitidas || op.acoes_permitidas === "" || op.acoes_permitidas === "[]";
+    
+    if (needsStatus || needsAcoes) {
+      const defaults = getRoleDefaultsServer(op.role);
+      const sp = needsStatus ? JSON.stringify(defaults.statusPermitidos) : op.status_permitidos;
+      const ap = needsAcoes ? JSON.stringify(defaults.acoesPermitidas) : op.acoes_permitidas;
+      updatePerms.run(sp, ap, op.name);
+      console.log(`[MIGRAÇÃO] Permissões inicializadas para: ${op.name}, papel: ${op.role}`);
+    }
   }
-} catch (e) { console.warn('Erro ao migrar permissões de operadores:', e); }
+} catch (e) { console.warn('Aviso: colunas de permissões podem ainda não existir, serão criadas no ALTER TABLE abaixo.', e.message); }
 
 // Migrar os_history e producao — adicionar campo pdf_url
 try { db.exec('ALTER TABLE os_history ADD COLUMN pdf_url TEXT DEFAULT ""'); } catch (e) { }
@@ -265,7 +272,16 @@ clientsData.forEach(([n, v]) => insertClient.run(n, v));
 db.prepare("INSERT OR IGNORE INTO operators (name, pin, path) VALUES (?, ?, ?)").run("Wendel", "1234", "");
 const configData = [["espessura", "1.14"], ["espessura", "1.7"], ["espessura", "2.8"], ["serviceType", "Fechamento de Arquivo"], ["serviceType", "Retoque / Alteracao"], ["serviceType", "Copia de Cliche"], ["serviceType", "Novo Cliche"], ["serviceType", "Reposicao"], ["serviceType", "Outro"]];
 const insertConfig = db.prepare("INSERT OR IGNORE INTO config_items (type, value) VALUES (?, ?)");
-configData.forEach(([t, v]) => insertConfig.run(t, v));
+
+// Só insere se não houver NENHUM item daquele tipo (evita recriar o que o usuário apagou)
+const hasEspessuras = db.prepare("SELECT COUNT(*) as c FROM config_items WHERE type = 'espessura'").get().c > 0;
+const hasServiceTypes = db.prepare("SELECT COUNT(*) as c FROM config_items WHERE type = 'serviceType' OR type = 'serviceTypes'").get().c > 0;
+
+configData.forEach(([t, v]) => {
+  if (t === 'espessura' && hasEspessuras) return;
+  if (t === 'serviceType' && hasServiceTypes) return;
+  insertConfig.run(t, v);
+});
 
 // Criar pasta do operador
 function criarPastaOperador(nome) {
@@ -384,12 +400,18 @@ app.post("/api/auth/login", rateLimit, (req, res) => {
     const op = db.prepare("SELECT name, pin, path, role, codigo, allowed_tabs, status_permitidos, acoes_permitidas FROM operators WHERE name = ?").get(name);
     if (!op) return res.status(404).json({ success: false, error: "Operador nao encontrado" });
     if (String(op.pin).trim() !== String(pin).trim()) return res.status(401).json({ success: false, error: "PIN incorreto" });
-    const allowedTabs = op.allowed_tabs ? JSON.parse(op.allowed_tabs) : [];
+    
+    const tryParse = (val, fallback) => {
+      if (!val || typeof val !== 'string') return fallback;
+      try { return JSON.parse(val); } catch (e) { return fallback; }
+    };
+
+    const allowedTabs = tryParse(op.allowed_tabs, []);
     const defaults = getRoleDefaultsServer(op.role);
-    const statusPermitidos = op.status_permitidos ? JSON.parse(op.status_permitidos) : defaults.statusPermitidos;
-    const acoesPermitidas = op.acoes_permitidas ? JSON.parse(op.acoes_permitidas) : defaults.acoesPermitidas;
+    const statusPermitidos = tryParse(op.status_permitidos, defaults.statusPermitidos);
+    const acoesPermitidas = tryParse(op.acoes_permitidas, defaults.acoesPermitidas);
     console.log('[LOGIN RETORNO]', JSON.stringify({ name: op.name, role: op.role, statusPermitidos, acoesPermitidas }));
-    return res.json({ success: true, user: { name: op.name, pin: op.pin, isAdmin: false, path: op.path || "", role: op.role || "arte", codigo: op.codigo || "", allowedTabs, statusPermitidos, acoesPermitidas } });
+    return res.json({ success: true, user: { name: op.name, pin: op.pin, isAdmin: op.role === 'admin', path: op.path || "", role: op.role || "arte", codigo: op.codigo || "", allowedTabs, statusPermitidos, acoesPermitidas } });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -445,9 +467,24 @@ app.delete("/api/clients/:name", (req, res) => {
 app.get("/api/operators", (req, res) => {
   try {
     const rows = db.prepare("SELECT name, pin, path, role, codigo, allowed_tabs, status_permitidos, acoes_permitidas FROM operators ORDER BY name ASC").all();
+    
+    const tryParse = (val, fallback) => {
+      if (!val || typeof val !== 'string') return fallback;
+      try { return JSON.parse(val); } catch (e) { return fallback; }
+    };
+
     const mapped = rows.map(r => {
       const defaults = getRoleDefaultsServer(r.role);
-      return { name: r.name, pin: r.pin, path: r.path || "", role: r.role || "arte", codigo: r.codigo || "", allowedTabs: r.allowed_tabs ? JSON.parse(r.allowed_tabs) : [], statusPermitidos: r.status_permitidos ? JSON.parse(r.status_permitidos) : defaults.statusPermitidos, acoesPermitidas: r.acoes_permitidas ? JSON.parse(r.acoes_permitidas) : defaults.acoesPermitidas };
+      return { 
+        name: r.name, 
+        pin: r.pin, 
+        path: r.path || "", 
+        role: r.role || "arte", 
+        codigo: r.codigo || "", 
+        allowedTabs: tryParse(r.allowed_tabs, []), 
+        statusPermitidos: tryParse(r.status_permitidos, defaults.statusPermitidos), 
+        acoesPermitidas: tryParse(r.acoes_permitidas, defaults.acoesPermitidas) 
+      };
     });
     res.json({ success: true, data: mapped });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -462,6 +499,7 @@ app.post("/api/operators", (req, res) => {
     const apJson = Array.isArray(acoesPermitidas) ? JSON.stringify(acoesPermitidas) : JSON.stringify(defaults.acoesPermitidas);
     db.prepare("INSERT OR REPLACE INTO operators (name, pin, path, role, codigo, allowed_tabs, status_permitidos, acoes_permitidas) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(name, String(pin), opPath || "", role || "arte", codigo || "", tabsJson, spJson, apJson);
     criarPastaOperador(name);
+    broadcastSse({ type: 'operators_updated' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
@@ -502,6 +540,7 @@ app.patch("/api/operators/:oldName/rename", (req, res) => {
       } catch (fsErr) { console.warn("Aviso: nao foi possivel renomear pasta:", fsErr.message); }
     }
     criarPastaOperador(safeName);
+    broadcastSse({ type: 'operators_updated' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
@@ -527,16 +566,50 @@ app.get("/api/config", (req, res) => {
 });
 app.post("/api/config", (req, res) => {
   try {
-    const { type, value } = req.body;
+    let { type, value } = req.body;
     if (!type || !value) return res.status(400).json({ success: false, error: "Tipo e valor obrigatorios" });
-    db.prepare("INSERT OR IGNORE INTO config_items (type, value) VALUES (?, ?)").run(type, value);
+    
+    // Normalização básica de plural/singular para consistência no DB
+    const typeMap = {
+      "serviceTypes": "serviceType",
+      "serviceType": "serviceType",
+      "espessuras": "espessura",
+      "espessura": "espessura",
+      "lineaturas": "lineatura",
+      "lineatura": "lineatura",
+      "materiais": "materiais"
+    };
+    
+    const resolvedType = typeMap[type] || type;
+    db.prepare("INSERT OR IGNORE INTO config_items (type, value) VALUES (?, ?)").run(resolvedType, value);
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 app.delete("/api/config", (req, res) => {
   try {
-    const { type, value } = req.body;
-    db.prepare("DELETE FROM config_items WHERE type = ? AND value = ?").run(type, value);
+    let { type, value } = req.body;
+    if (!type || !value) return res.status(400).json({ success: false, error: "Tipo e valor obrigatorios" });
+    
+    // Normalização básica de plural/singular
+    const typeMap = {
+      "serviceTypes": "serviceType",
+      "serviceType": "serviceType",
+      "espessuras": "espessura",
+      "espessura": "espessura",
+      "lineaturas": "lineatura",
+      "lineatura": "lineatura",
+      "materiais": "materiais"
+    };
+    
+    const resolvedType = typeMap[type] || type;
+    const fallbackType = (resolvedType === "serviceType" ? "serviceTypes" : 
+                          resolvedType === "espessura" ? "espessuras" : 
+                          resolvedType === "lineatura" ? "lineaturas" : resolvedType);
+
+    db.prepare("DELETE FROM config_items WHERE type = ? AND value = ?").run(resolvedType, value);
+    if (fallbackType !== resolvedType) {
+      db.prepare("DELETE FROM config_items WHERE type = ? AND value = ?").run(fallbackType, value);
+    }
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
@@ -768,6 +841,24 @@ app.get("/api/os-history/:id/events", (req, res) => {
   try {
     const rows = db.prepare("SELECT * FROM os_events WHERE os_id=? ORDER BY timestamp ASC").all(req.params.id);
     res.json({ success: true, data: rows.map(r => ({ id: r.id, osId: r.os_id, evento: r.evento, descricao: r.descricao, operator: r.operator, timestamp: r.timestamp })) });
+  } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.delete("/api/os-history/:id", (req, res) => {
+  try {
+    const id = resolveOsHistoryId(req.params.id);
+    if (!id) return res.status(404).json({ success: false, error: "OS não encontrada" });
+    const row = db.prepare("SELECT os_base, os_seq FROM os_history WHERE id = ?").get(id);
+    db.prepare("DELETE FROM os_events WHERE os_id = ?").run(id);
+    db.prepare("DELETE FROM os_history WHERE id = ?").run(id);
+    if (row) {
+      const osFinal = `${row.os_base || ''}${row.os_seq || ''}`;
+      db.prepare("DELETE FROM producao WHERE id = ? OR os_final = ?").run(id, osFinal);
+    } else {
+      db.prepare("DELETE FROM producao WHERE id = ?").run(id);
+    }
+    broadcastUpdate('os_history');
+    res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 

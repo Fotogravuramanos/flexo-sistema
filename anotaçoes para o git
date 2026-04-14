@@ -1,6 +1,10 @@
+
+
+
 git add .
 
 git commit -m "chore: atualizacao do motor e ignorando novos backups"
 
 git push --set-upstream origin master
 
+Remove-Item -Recurse -Force .git // se for preciso apagar a memoria do git 

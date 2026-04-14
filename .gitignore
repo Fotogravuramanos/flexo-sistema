@@ -3,7 +3,15 @@
 # ==============================
 
 # 1. Dependências do Motor (Muito pesado)
-node_modules/
+*   Se tudoestiver OK, aparecerá a janela do **Painel Flexo v2.5 – Dynamic Mode**.
+*   Caso ocorra algum erro, copie a mensagem completa e me envie que eu ajudo a depurar.
+
+---
+
+
+## 6️⃣ (Opcional) Preparar o repositório para compartilhar
+
+Quando estiver satisfeito com o funcionamento, faça um commit final e envie para o seu fork/remote:
 
 # 2. Banco de Dados (O Cofre - NUNCA SUBIR)
 *.db
@@ -32,3 +40,4 @@ database.db-journal
 # 6. Logs de erro
 npm-debug.log*
 *.log
+node_modules
