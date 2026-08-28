@@ -204,6 +204,26 @@ try {
 // Colunas extras caso o banco venha de versão antiga
 try { db.exec('ALTER TABLE pedidos ADD COLUMN frete REAL DEFAULT 0'); } catch (e) { }
 try { db.exec('ALTER TABLE pedidos ADD COLUMN valor_pago REAL DEFAULT 0'); } catch (e) { }
+
+// Migração: garantir número de pedido único (remove duplicados antigos mantendo o mais completo)
+try {
+  const dups = db.prepare(`
+    SELECT numero_pedido FROM pedidos
+    WHERE TRIM(COALESCE(numero_pedido,'')) <> ''
+    GROUP BY numero_pedido HAVING COUNT(*) > 1
+  `).all();
+  for (const d of dups) {
+    const rows = db.prepare("SELECT rowid, id, valor_final, valor_pago FROM pedidos WHERE numero_pedido = ? ORDER BY valor_pago DESC, valor_final DESC, rowid ASC").all(d.numero_pedido);
+    const keep = rows[0];
+    for (const r of rows.slice(1)) {
+      db.prepare("DELETE FROM pedidos WHERE rowid = ?").run(r.rowid);
+      db.prepare("UPDATE os_history SET pedido_id = ? WHERE pedido_id = ?").run(keep.id, r.id);
+    }
+    console.log(`[MIGRACAO] Pedido duplicado consolidado: ${d.numero_pedido}`);
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_pedidos_numero_unico ON pedidos(numero_pedido);');
+} catch (e) { console.warn('[MIGRACAO] Índice único de pedidos:', e.message); }
+
 try { db.exec('ALTER TABLE os_history ADD COLUMN status_faturamento TEXT DEFAULT "SEM_PEDIDO"'); } catch (e) { }
 try { db.exec('ALTER TABLE os_history ADD COLUMN pedido_id TEXT DEFAULT ""'); } catch (e) { }
 try { db.exec('ALTER TABLE os_history ADD COLUMN pedido_numero TEXT DEFAULT ""'); } catch (e) { }
@@ -364,7 +384,13 @@ function resolveOsHistoryId(ref) {
 }
 
 function applyPedidoStatusToOs(pedidoId, pedidoNumero, status) {
-  const targetStatus = status === 'PAGO' ? 'FATURADA' : status === 'CANCELADO' ? 'SEM_PEDIDO' : 'EM_PEDIDO';
+  if (status === 'CANCELADO') {
+    // Cancelou: desfaz o vínculo para a OS não voltar como "TEM PEDIDOS"
+    db.prepare("UPDATE os_history SET status_faturamento = 'SEM_PEDIDO', pedido_id = '', pedido_numero = '' WHERE pedido_id = ? OR pedido_numero = ?")
+      .run(pedidoId, pedidoNumero);
+    return;
+  }
+  const targetStatus = status === 'PAGO' ? 'FATURADA' : 'EM_PEDIDO';
   db.prepare("UPDATE os_history SET status_faturamento = ? WHERE pedido_id = ? OR pedido_numero = ?")
     .run(targetStatus, pedidoId, pedidoNumero);
 }
